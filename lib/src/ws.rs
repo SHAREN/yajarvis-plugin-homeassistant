@@ -266,6 +266,55 @@ async fn send_json(ws: &mut WsStream, v: Value) -> Result<(), ()> {
         .map_err(|_| ())
 }
 
+/// Read both lists on a short-lived connection. No subscription or HA writes are made.
+pub(crate) async fn assist_snapshot(cfg: &Config) -> Result<(Value, Value), String> {
+    let base = validate_url(&cfg.url)?;
+    let mut url = reqwest::Url::parse(&format!("{base}/api/websocket"))
+        .map_err(|_| "Неверный адрес Home Assistant".to_string())?;
+    let scheme = if url.scheme() == "https" { "wss" } else { "ws" };
+    url.set_scheme(scheme)
+        .map_err(|_| "Неверная схема WebSocket".to_string())?;
+    let ws_cfg = WebSocketConfig::default()
+        .max_message_size(Some(8 * 1024 * 1024))
+        .max_frame_size(Some(8 * 1024 * 1024));
+    let connector = (cfg.insecure_tls && url.scheme() == "wss").then(insecure_tls_connector);
+    let mut ws = connect_async_tls_with_config(url.as_str(), Some(ws_cfg), false, connector)
+        .await
+        .map_err(|_| "Не удалось подключиться к Home Assistant".to_string())?
+        .0;
+    if read_msg(&mut ws).await.as_ref().and_then(|v| v["type"].as_str()) != Some("auth_required") {
+        return Err("Неверное приветствие Home Assistant".into());
+    }
+    send_json(&mut ws, json!({"type": "auth", "access_token": cfg.token}))
+        .await
+        .map_err(|_| "Не удалось войти в Home Assistant".to_string())?;
+    if read_msg(&mut ws).await.as_ref().and_then(|v| v["type"].as_str()) != Some("auth_ok") {
+        return Err("Home Assistant не разрешил вход".into());
+    }
+
+    async fn list(ws: &mut WsStream, id: u64, command: &str) -> Result<Value, String> {
+        send_json(ws, json!({"id": id, "type": command}))
+            .await
+            .map_err(|_| "Не удалось запросить список Home Assistant".to_string())?;
+        let response = read_msg(ws).await.ok_or("Нет ответа Home Assistant")?;
+        if response["type"] != "result" || response["id"].as_u64() != Some(id) {
+            return Err("Неверный ответ Home Assistant".into());
+        }
+        match response["success"].as_bool() {
+            Some(true) => {}
+            Some(false) => return Err("Home Assistant не разрешил чтение списка".into()),
+            None => return Err("Неверный ответ Home Assistant".into()),
+        }
+        response.get("result").cloned().ok_or_else(|| "Нет списка Home Assistant".into())
+    }
+
+    let registry = list(&mut ws, 1, "config/entity_registry/list").await?;
+    let exposed = list(&mut ws, 2, "homeassistant/expose_entity/list").await?;
+    let exposures = exposed.get("exposed_entities").cloned()
+        .ok_or("Нет списка доступных Assist устройств")?;
+    Ok((registry, exposures))
+}
+
 pub(crate) async fn fetch_script_fields(
     base: &str,
     token: &str,

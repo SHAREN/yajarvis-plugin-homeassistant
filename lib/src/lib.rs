@@ -1,4 +1,5 @@
 //! Home Assistant: самостоятельный модуль, без зависимости от ядра и Go.
+mod assist;
 mod automations;
 mod commands;
 mod control;
@@ -735,6 +736,21 @@ impl HomeAssistant {
                 }
             }
             return serde_json::to_value(&c.cfg).map_err(|e| e.to_string());
+        }
+        if op == "assist.visibility" {
+            if p.get("args").is_some_and(|v| {
+                !v.is_null() && !v.as_object().is_some_and(|o| o.is_empty())
+            }) {
+                return Err("assist.visibility не принимает аргументы".into());
+            }
+            if !cfg.ready() {
+                return Err("Home Assistant не настроен".into());
+            }
+            // This read-only request uses a fresh snapshot and does not start the live sync loop.
+            let c = self.client_for(cfg, ws::spawn_idle());
+            return tokio::time::timeout(Duration::from_secs(15), c.assist_visibility())
+                .await
+                .map_err(|_| "Home Assistant не ответил вовремя".to_string())?;
         }
         let c = if !cfg.ready() {
             self.stop();
